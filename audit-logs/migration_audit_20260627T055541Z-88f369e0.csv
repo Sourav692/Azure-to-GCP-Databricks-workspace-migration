@@ -1,2 +1,0 @@
-run_id,migrated_at,source_path,target_path,notebook_name,language,source_object_id,source_modified_at,target_object_id,target_modified_at,status,format,operator,source_host,target_host
-20260627T055541Z-88f369e0,2026-06-27T05:55:55+00:00,/Users/sourav.banerjee@databricks.com,/Users/sourav.banerjee@databricks.com,,,,,,,FAILED,DBC,sourav.banerjee@databricks.com,https://fevm-classic-stable-oo7hxl.cloud.databricks.com,https://8259554521567186.6.gcp.databricks.com

@@ -1,58 +1,56 @@
-Capability test matrix
+Capability test matrix — app version
 
-┌─────┬─────────────────────┬──────────────────────────────────────────────────────────┬───────────────────────────────────────────┬─────────────┐
-│  #  │     Capability      │                       How to test                        │          What success looks like          │   Writes?   │
-├─────┼─────────────────────┼──────────────────────────────────────────────────────────┼───────────────────────────────────────────┼─────────────┤
-│ 1   │ Dry-run preview     │ ... --paths /Users/.../folder1 --dry-run                 │ "would migrate 2 notebook(s)", no [CMD]   │ Read-only   │
-│     │                     │                                                          │ writes                                    │             │
-├─────┼─────────────────────┼──────────────────────────────────────────────────────────┼───────────────────────────────────────────┼─────────────┤
-│     │ SOURCE format       │ ... --paths /Users/.../folder1 --format SOURCE           │ .py files land in export dir + target;    │             │
-│ 2   │ (editable, no       │ --target-prefix /Shared/_mig_test                        │ cell outputs dropped                      │ Scratch     │
-│     │ outputs)            │                                                          │                                           │             │
-├─────┼─────────────────────┼──────────────────────────────────────────────────────────┼───────────────────────────────────────────┼─────────────┤
-│ 3   │ DBC format (outputs │ ... --paths /Users/.../folder1 --target-prefix           │ Notebooks at /Shared/_mig_test_dbc/...    │ Scratch     │
-│     │  preserved)         │ /Shared/_mig_test_dbc                                    │ with outputs intact                       │             │
-├─────┼─────────────────────┼──────────────────────────────────────────────────────────┼───────────────────────────────────────────┼─────────────┤
-│ 4   │ Target-prefix       │ any run with --target-prefix /Shared/_mig_test           │ Source tree mirrored under the prefix     │ Scratch     │
-│     │ mapping             │                                                          │ (not 1:1)                                 │             │
-├─────┼─────────────────────┼──────────────────────────────────────────────────────────┼───────────────────────────────────────────┼─────────────┤
-│ 5   │ Only-new (additive) │ run #4 twice with --only-new                             │ 1st: new=N; 2nd: already-on-target=N      │ Scratch     │
-│     │                     │                                                          │ new=0, nothing overwritten                │             │
-├─────┼─────────────────────┼──────────────────────────────────────────────────────────┼───────────────────────────────────────────┼─────────────┤
-│ 6   │ Changed-only        │ migrate, edit 1 notebook on source, re-run with          │ new=0 modified=1 unchanged=…; only the    │ Scratch     │
-│     │ (incremental)       │ --changed-only                                           │ edited one re-imported                    │             │
-├─────┼─────────────────────┼──────────────────────────────────────────────────────────┼───────────────────────────────────────────┼─────────────┤
-│     │ Conflict detection  │ after #6, edit the same notebook on both sides, re-run   │ Flagged conflicts=1; resolved per policy; │             │
-│ 7   │ + resolution        │ --changed-only --on-conflict target (try source/skip     │  target writes a CONFLICT-KEPT-TARGET     │ Scratch     │
-│     │                     │ too)                                                     │ audit row                                 │             │
-├─────┼─────────────────────┼──────────────────────────────────────────────────────────┼───────────────────────────────────────────┼─────────────┤
-│     │ Skip-repos          │ --paths /Users/.../<home> --dry-run then add             │                                           │             │
-│ 8   │ (default) vs        │ --no-skip-repos                                          │ 6 notebooks vs 17 notebooks + 360 files   │ Read-only   │
-│     │ include             │                                                          │                                           │             │
-├─────┼─────────────────────┼──────────────────────────────────────────────────────────┼───────────────────────────────────────────┼─────────────┤
-│ 9   │ Notebooks-only      │ --paths /Users/.../<home> --no-skip-repos                │ 17 notebooks, no "+ file(s)"              │ Read-only   │
-│     │                     │ --notebooks-only --dry-run                               │                                           │             │
-├─────┼─────────────────────┼──────────────────────────────────────────────────────────┼───────────────────────────────────────────┼─────────────┤
-│ 10  │ Verify / mismatch   │ any default run (verify on)                              │ verify: source=N target=N -> OK           │ Scratch     │
-├─────┼─────────────────────┼──────────────────────────────────────────────────────────┼───────────────────────────────────────────┼─────────────┤
-│ 11  │ No-overwrite        │ re-run #3 with --no-overwrite                            │ Existing target left untouched            │ Scratch     │
-├─────┼─────────────────────┼──────────────────────────────────────────────────────────┼───────────────────────────────────────────┼─────────────┤
-│ 12  │ Audit — 3 sinks     │ any real run, then inspect ./audit-logs/, the UC volume, │ One row per notebook in CSV/JSON/JSONL +  │ Scratch +   │
-│     │                     │  the UC table                                            │ volume copy + Delta table                 │ audit       │
-├─────┼─────────────────────┼──────────────────────────────────────────────────────────┼───────────────────────────────────────────┼─────────────┤
-│ 13  │ Query audit (no     │ --show-audit then --show-audit <run_id>                  │ Recent runs list; then that run's         │ Read-only   │
-│     │ migration)          │                                                          │ per-notebook rows                         │             │
-├─────┼─────────────────────┼──────────────────────────────────────────────────────────┼───────────────────────────────────────────┼─────────────┤
-│     │                     │                                                          │                                           │ Scratch     │
-│ 14  │ Audit sink toggles  │ a run with --no-audit-volume --no-audit-table            │ Only the local manifest is written        │ (local      │
-│     │                     │                                                          │                                           │ only)       │
-├─────┼─────────────────────┼──────────────────────────────────────────────────────────┼───────────────────────────────────────────┼─────────────┤
-│ 15  │ Multiple paths /    │ --paths A B C or --paths-file folders.txt                │ All listed paths migrated in one          │ Scratch     │
-│     │ paths-file          │                                                          │ run/run_id                                │             │
-├─────┼─────────────────────┼──────────────────────────────────────────────────────────┼───────────────────────────────────────────┼─────────────┤
-│ 16  │ Safety guard (home  │ --paths /Users/sourav.banerjee@databricks.com (full DBC, │ Refused with guidance, no delete issued   │ Read-only   │
-│     │ dir / root)         │  no prefix)                                              │                                           │ (refused)   │
-├─────┼─────────────────────┼──────────────────────────────────────────────────────────┼───────────────────────────────────────────┼─────────────┤
-│ 17  │ Streamlit app +     │ streamlit run app/app.py → Preview→Run a scratch path →  │ UI run streams; dashboard shows the new   │ Scratch     │
-│     │ dashboard           │ Audit tab                                                │ run, metrics, records, CSV export         │             │
-└─────┴─────────────────────┴──────────────────────────────────────────────────────────┴───────────────────────────────────────────┴─────────────┘
+┌─────┬────────────────────┬──────────────────────────────────────────────────────────────┬────────────────────────────────────────┬──────────────┐
+│  #  │     Capability     │                       Steps in the app                       │        What success looks like         │   Writes?    │
+├─────┼────────────────────┼──────────────────────────────────────────────────────────────┼────────────────────────────────────────┼──────────────┤
+│ 1   │ Dry-run preview    │ Add path …/folder1 → Preview (dry-run)                       │ "would migrate 2 notebook(s)", no      │ Read-only    │
+│     │                    │                                                              │ writes streamed                        │              │
+├─────┼────────────────────┼──────────────────────────────────────────────────────────────┼────────────────────────────────────────┼──────────────┤
+│ 2   │ SOURCE format      │ Add …/folder1; Format = SOURCE; Target prefix =              │ .py files at scratch path, cell        │ Scratch      │
+│     │                    │ /Shared/_mig_test; Preview → tick confirm → Run              │ outputs dropped                        │              │
+├─────┼────────────────────┼──────────────────────────────────────────────────────────────┼────────────────────────────────────────┼──────────────┤
+│ 3   │ DBC format         │ Add …/folder1; Format = DBC; prefix = /Shared/_mig_test_dbc; │ Notebooks at scratch path with outputs │ Scratch      │
+│     │                    │  Run                                                         │  intact                                │              │
+├─────┼────────────────────┼──────────────────────────────────────────────────────────────┼────────────────────────────────────────┼──────────────┤
+│ 4   │ Target-prefix      │ Set Target prefix = /Shared/_mig_test; Run                   │ Source tree mirrored under the prefix  │ Scratch      │
+│     │ mapping            │                                                              │ (not 1:1)                              │              │
+├─────┼────────────────────┼──────────────────────────────────────────────────────────────┼────────────────────────────────────────┼──────────────┤
+│ 5   │ Only-new           │ Mode = Only new; prefix scratch; Run twice                   │ 2nd run: already-on-target=N, new=0,   │ Scratch      │
+│     │ (additive)         │                                                              │ nothing overwritten                    │              │
+├─────┼────────────────────┼──────────────────────────────────────────────────────────────┼────────────────────────────────────────┼──────────────┤
+│ 6   │ Changed-only       │ Mode = Changed only; Run; edit 1 source notebook in the      │ new=0 modified=1 unchanged=…; only     │ Scratch      │
+│     │ (incremental)      │ workspace; Run again                                         │ edited one re-imported                 │              │
+├─────┼────────────────────┼──────────────────────────────────────────────────────────────┼────────────────────────────────────────┼──────────────┤
+│     │                    │ Mode = Changed only, On conflict = target (also try          │ conflicts=1, resolved per policy;      │              │
+│ 7   │ Conflict detection │ source/skip); edit same notebook on both sides; Run          │ target → CONFLICT-KEPT-TARGET audit    │ Scratch      │
+│     │                    │                                                              │ row                                    │              │
+├─────┼────────────────────┼──────────────────────────────────────────────────────────────┼────────────────────────────────────────┼──────────────┤
+│ 8   │ Skip-repos vs      │ Add home dir path; Preview with Skip Git/Repo folders ✓,     │ 6 notebooks vs 17 notebooks + 360      │ Read-only    │
+│     │ include            │ then uncheck and Preview again                               │ files                                  │              │
+├─────┼────────────────────┼──────────────────────────────────────────────────────────────┼────────────────────────────────────────┼──────────────┤
+│ 9   │ Notebooks-only     │ Add home dir; uncheck Skip Git/Repo folders, tick Notebooks  │ 17 notebooks, no "+ file(s)"           │ Read-only    │
+│     │                    │ only; Preview                                                │                                        │              │
+├─────┼────────────────────┼──────────────────────────────────────────────────────────────┼────────────────────────────────────────┼──────────────┤
+│ 10  │ Verify counts      │ Keep Verify counts after migrate ✓; Run a scratch path       │ verify: source=N target=N -> OK in     │ Scratch      │
+│     │                    │                                                              │ output                                 │              │
+├─────┼────────────────────┼──────────────────────────────────────────────────────────────┼────────────────────────────────────────┼──────────────┤
+│ 11  │ No-overwrite       │ Format = DBC, tick Do not overwrite existing; re-run the #3  │ Existing target left untouched         │ Scratch      │
+│     │                    │ path                                                         │                                        │              │
+├─────┼────────────────────┼──────────────────────────────────────────────────────────────┼────────────────────────────────────────┼──────────────┤
+│ 12  │ Audit — 3 sinks    │ Expand Audit sinks (advanced), tick UC Volume + UC Delta     │ Rows in local + volume + table         │ Scratch +    │
+│     │                    │ table (fill table/volume/warehouse); Run                     │                                        │ audit        │
+├─────┼────────────────────┼──────────────────────────────────────────────────────────────┼────────────────────────────────────────┼──────────────┤
+│ 13  │ Query / view audit │ Open the 📊 Audit dashboard tab                              │ Runs, records, metrics, status         │ Read-only    │
+│     │                    │                                                              │ breakdown visible                      │              │
+├─────┼────────────────────┼──────────────────────────────────────────────────────────────┼────────────────────────────────────────┼──────────────┤
+│ 14  │ Audit sink toggles │ Leave UC Volume/Table off (default) in advanced; Run         │ Only the local manifest written        │ Scratch      │
+│     │                    │                                                              │                                        │ (local only) │
+├─────┼────────────────────┼──────────────────────────────────────────────────────────────┼────────────────────────────────────────┼──────────────┤
+│ 15  │ Multiple paths     │ Add several paths to Selected paths; Run                     │ All migrated under one run_id          │ Scratch      │
+├─────┼────────────────────┼──────────────────────────────────────────────────────────────┼────────────────────────────────────────┼──────────────┤
+│ 16  │ Safety guard       │ Add /Users/sourav.banerjee@databricks.com; Mode = Full,      │ Refused with guidance, no delete       │ Read-only    │
+│     │                    │ Format = DBC, no prefix; Run                                 │ issued                                 │ (refused)    │
+├─────┼────────────────────┼──────────────────────────────────────────────────────────────┼────────────────────────────────────────┼──────────────┤
+│ 17  │ Dashboard + export │ After runs, 📊 Audit dashboard → filter by run/status →      │ Metrics/records update; CSV downloads  │ —            │
+│     │                    │ Download CSV                                                 │                                        │              │
+└─────┴────────────────────┴──────────────────────────────────────────────────────────────┴────────────────────────────────────────┴──────────────┘
