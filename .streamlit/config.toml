@@ -1,0 +1,11 @@
+# Streamlit theme for the notebook-migration app.
+# Chosen for WCAG AA contrast: near-black body text on white (~15:1), and a
+# Databricks-red primary (#D7280F) that yields ~4.9:1 with the white button text
+# Streamlit auto-selects — above the 4.5:1 AA threshold for normal text.
+[theme]
+base = "light"
+primaryColor = "#D7280F"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F4F6F8"
+textColor = "#1B2A32"
+font = "sans serif"

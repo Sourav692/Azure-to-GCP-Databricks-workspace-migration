@@ -100,28 +100,38 @@ def ws_list(cli_bin: str, profile: str, path: str) -> list[dict]:
     return objs or []
 
 
-def run_and_stream(cmd: list[str], cwd: Path) -> int:
-    """Run a command, streaming combined stdout/stderr into a live code block."""
-    placeholder = st.empty()
+def run_and_stream(cmd: list[str], cwd: Path, *, label: str = "Running…") -> int:
+    """Run a command, streaming combined stdout/stderr into a live code block.
+
+    Wrapped in st.status so the run shows an explicit in-progress / complete /
+    error state (visibility of system status) instead of a silent code block."""
     buf: list[str] = []
-    try:
-        proc = subprocess.Popen(
-            cmd, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, bufsize=1,
-        )
-    except FileNotFoundError as e:
-        st.error(f"Cannot launch migration: {e}")
-        return 127
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        buf.append(line.rstrip("\n"))
-        placeholder.code("\n".join(buf[-600:]), language="log")
-    rc = proc.wait()
+    rc = 127
+    with st.status(label, expanded=True) as status:
+        try:
+            proc = subprocess.Popen(
+                cmd, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, bufsize=1,
+            )
+        except FileNotFoundError as e:
+            status.update(label="Could not launch migration", state="error")
+            st.error(f"Cannot launch migration: {e}")
+            return 127
+        assert proc.stdout is not None
+        placeholder = st.empty()
+        for line in proc.stdout:
+            buf.append(line.rstrip("\n"))
+            placeholder.code("\n".join(buf[-600:]), language="log")
+        rc = proc.wait()
+        if rc == 0:
+            status.update(label="Finished — exit code 0", state="complete")
+        else:
+            status.update(label=f"Finished with errors — exit code {rc}", state="error")
     if rc == 0:
-        st.success(f"Finished — exit code {rc}")
+        st.success("Migration finished cleanly (exit code 0).")
     else:
         st.error(f"Finished with errors — exit code {rc} "
-                 "(2 = auth, 1 = a path failed/mismatch)")
+                 "(2 = auth, 1 = a path failed/mismatch).")
     return rc
 
 
@@ -156,6 +166,7 @@ if not NOTEBOOK_SCRIPT.exists():
     st.stop()
 
 st.sidebar.title("⚙️ Configuration")
+st.sidebar.caption("Global settings — apply to both tabs.")
 cli_bin = st.sidebar.text_input("databricks CLI binary", value="databricks",
                                 help="Path to the databricks CLI (default: on PATH).")
 audit_dir = Path(st.sidebar.text_input("Audit directory", value=str(DEFAULT_AUDIT_DIR),
@@ -200,28 +211,34 @@ with tab_migrate:
                 return i
         return 0
 
-    c1, c2 = st.columns(2)
-    with c1:
-        src = st.selectbox("Source workspace (profile)", profile_names,
-                           index=pick_default(["aws", "azure", "source"]), format_func=fmt)
-        ok_s, who_s = whoami(cli_bin, src)
-        if ok_s:
-            st.success(f"✓ {who_s}")
-        else:
-            st.error(f"✗ {who_s} — run `databricks auth login --profile {src}`")
-    with c2:
-        tgt = st.selectbox("Target workspace (profile)", profile_names,
-                           index=pick_default(["gcp", "target", "dest"]), format_func=fmt)
-        ok_t, who_t = whoami(cli_bin, tgt)
-        if ok_t:
-            st.success(f"✓ {who_t}")
-        else:
-            st.error(f"✗ {who_t} — run `databricks auth login --profile {tgt}`")
+    st.subheader("1 · Connect workspaces", divider="gray")
+    with st.container(border=True):
+        c1, c2 = st.columns(2)
+        with c1:
+            src = st.selectbox("Source workspace (profile)", profile_names,
+                               index=pick_default(["aws", "azure", "source"]), format_func=fmt)
+            ok_s, who_s = whoami(cli_bin, src)
+            if ok_s:
+                st.success(f"✓ Authenticated as {who_s}")
+            else:
+                st.error(f"✗ Not authenticated: {who_s} — run "
+                         f"`databricks auth login --profile {src}`")
+        with c2:
+            tgt = st.selectbox("Target workspace (profile)", profile_names,
+                               index=pick_default(["gcp", "target", "dest"]), format_func=fmt)
+            ok_t, who_t = whoami(cli_bin, tgt)
+            if ok_t:
+                st.success(f"✓ Authenticated as {who_t}")
+            else:
+                st.error(f"✗ Not authenticated: {who_t} — run "
+                         f"`databricks auth login --profile {tgt}`")
 
-    if src == tgt:
-        st.warning("Source and target are the same profile — double-check this is intentional.")
+        if src == tgt:
+            st.warning("⚠️ Source and target are the same profile — double-check this is intentional.")
 
-    st.markdown("#### Paths to migrate")
+    st.subheader("2 · Choose what to migrate", divider="gray")
+    st.caption("Add one or more source workspace folders or notebooks — browse the tree below, "
+               "or type a path and press **Add**.")
     st.session_state.setdefault("paths", [])
 
     pc1, pc2 = st.columns([4, 1])
@@ -262,7 +279,8 @@ with tab_migrate:
                     st.rerun()
             else:
                 cc1.write(f"📄 {label}  ·  _{otype}_")
-            if cc2.button("➕", key=f"add_{opath}") and opath not in st.session_state.paths:
+            if cc2.button("➕", key=f"add_{opath}", help=f"Add {opath} to the migration list") \
+                    and opath not in st.session_state.paths:
                 st.session_state.paths.append(opath)
                 st.rerun()
 
@@ -271,13 +289,13 @@ with tab_migrate:
         for i, p in enumerate(list(st.session_state.paths)):
             rc1, rc2 = st.columns([6, 1])
             rc1.code(p, language="text")
-            if rc2.button("🗑️", key=f"rm_{i}"):
+            if rc2.button("🗑️", key=f"rm_{i}", help="Remove this path"):
                 st.session_state.paths.pop(i)
                 st.rerun()
     else:
         st.caption("No paths selected yet.")
 
-    st.markdown("#### Options")
+    st.subheader("3 · Options", divider="gray")
     o1, o2, o3 = st.columns(3)
     with o1:
         fmt_choice = st.radio("Format", ["DBC", "SOURCE"],
@@ -304,8 +322,12 @@ with tab_migrate:
         notebooks_only = st.checkbox("Notebooks only (skip files)", value=False,
                                      help="Ignore workspace FILE objects (.py/.json/.whl/...); "
                                           "migrate notebooks only.")
-        no_overwrite = st.checkbox("Do not overwrite existing (Full mode)", value=False)
-        verify = st.checkbox("Verify counts after migrate", value=True)
+        no_overwrite = st.checkbox("Do not overwrite existing (Full mode)", value=False,
+                                   help="Full mode only: skip notebooks already on the target "
+                                        "instead of overwriting them.")
+        verify = st.checkbox("Verify counts after migrate", value=True,
+                             help="After migrating, re-list source and target and confirm the "
+                                  "notebook counts match.")
     st.caption("ℹ️ **Skip-repos / Notebooks-only** apply to **Only-new** and **Changed-only** "
                "modes (and the preview). **Full** mode copies the whole folder via DBC/SOURCE. "
                "Full mode can't overwrite a user home directory (e.g. `/Users/you@co.com`) — "
@@ -378,26 +400,34 @@ with tab_migrate:
             cmd += ["--dry-run"]
         return cmd
 
-    st.markdown("---")
+    st.subheader("4 · Preview & run", divider="gray")
     can_run = bool(st.session_state.paths) and ok_s and ok_t
     if not st.session_state.paths:
-        st.info("Add at least one path above.")
+        st.info("Add at least one path above to enable preview and run.")
     elif not (ok_s and ok_t):
-        st.info("Fix the auth errors above before running.")
+        st.info("Fix the authentication errors above before running.")
+    else:
+        prefix_note = f"`{target_prefix.strip()}`" if target_prefix.strip() else "_1:1 (same path)_"
+        st.markdown(
+            f"**Ready** — {len(st.session_state.paths)} path(s) · "
+            f"`{src}` → `{tgt}` · format **{fmt_choice}** · mode **{mode}** · prefix {prefix_note}"
+        )
 
+    st.caption("Always **Preview (dry-run)** first — it streams what would happen without writing.")
     b1, b2 = st.columns(2)
     with b1:
         if st.button("👁️ Preview (dry-run)", width="stretch", disabled=not can_run):
             cmd = build_cmd(dry_run=True)
             st.code(" ".join(shlex.quote(c) for c in cmd), language="bash")
-            run_and_stream(cmd, cwd=REPO_ROOT)
+            run_and_stream(cmd, cwd=REPO_ROOT, label="Previewing (dry-run)…")
     with b2:
-        confirm = st.checkbox("I previewed this and want to write to the target")
+        confirm = st.checkbox("I previewed this and want to write to the target",
+                              help="Required before a real run — guards against accidental writes.")
         if st.button("🚀 Run migration", type="primary", width="stretch",
                      disabled=not (can_run and confirm)):
             cmd = build_cmd(dry_run=False)
             st.code(" ".join(shlex.quote(c) for c in cmd), language="bash")
-            run_and_stream(cmd, cwd=REPO_ROOT)
+            run_and_stream(cmd, cwd=REPO_ROOT, label="Running migration…")
             st.cache_data.clear()  # so the dashboard picks up the new run
 
 
@@ -405,7 +435,8 @@ with tab_migrate:
 # Tab 2 — Audit dashboard
 # --------------------------------------------------------------------------- #
 with tab_audit:
-    st.markdown(f"Reading audit manifests from `{audit_dir}`")
+    st.subheader("Audit dashboard", divider="gray")
+    st.caption(f"Reading local audit manifests from `{audit_dir}`")
     if st.button("🔄 Reload audit data"):
         st.rerun()
 
@@ -421,18 +452,19 @@ with tab_audit:
         if col not in df.columns:
             df[col] = None
 
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Runs", df["run_id"].nunique())
-    m2.metric("Notebook records", len(df))
-    m3.metric("Distinct notebooks", df["notebook_name"].replace("", pd.NA).nunique())
-    last = df["migrated_at"].dropna().max()
-    m4.metric("Last activity", str(last)[:19] if last else "—")
+    with st.container(border=True):
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Runs", df["run_id"].nunique())
+        m2.metric("Notebook records", len(df))
+        m3.metric("Distinct notebooks", df["notebook_name"].replace("", pd.NA).nunique())
+        last = df["migrated_at"].dropna().max()
+        m4.metric("Last activity", str(last)[:19] if last else "—")
 
-    st.markdown("#### Status breakdown")
+    st.subheader("Status breakdown", divider="gray")
     status_counts = df["status"].fillna("(none)").value_counts()
     st.bar_chart(status_counts)
 
-    st.markdown("#### Runs")
+    st.subheader("Runs", divider="gray")
     runs = (df.groupby("run_id")
               .agg(records=("run_id", "size"),
                    first_at=("migrated_at", "min"),
@@ -444,7 +476,7 @@ with tab_audit:
               .sort_values("first_at", ascending=False))
     st.dataframe(runs, width="stretch", hide_index=True)
 
-    st.markdown("#### Records")
+    st.subheader("Records", divider="gray")
     run_filter = st.selectbox("Filter by run", ["(all)"] + runs["run_id"].tolist())
     status_filter = st.multiselect("Filter by status", sorted(df["status"].dropna().unique().tolist()))
     view = df.copy()
