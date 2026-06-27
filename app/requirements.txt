@@ -1,0 +1,6 @@
+# Local migration app dependencies.
+# The migration logic itself (migrate_notebooks_cli.py) is stdlib-only — these are
+# just for the Streamlit front-end. pandas ships with streamlit but is pinned here
+# because the audit dashboard uses it directly.
+streamlit>=1.49
+pandas>=1.5
