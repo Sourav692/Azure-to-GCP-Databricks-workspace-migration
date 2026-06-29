@@ -500,6 +500,29 @@ def show_audit(args, cli) -> int:
 # --------------------------------------------------------------------------- #
 # Export / import (per format)
 # --------------------------------------------------------------------------- #
+def _import_or_guide(cmd, tgt_path, overwrite, dry_run) -> None:
+    """Run a bulk import/import-dir command. When NOT overwriting, the CLI has no
+    skip-existing mode — it aborts on the first object that already exists
+    (RESOURCE_ALREADY_EXISTS), leaving a partial copy. Catch that and raise an
+    actionable error pointing at --only-new (additive) instead of a raw CLI failure."""
+    if overwrite or dry_run:
+        run(cmd, dry_run=dry_run)            # overwrite-mode failures raise as usual
+        return
+    proc = run(cmd, check=False, dry_run=dry_run)
+    if proc.returncode == 0:
+        return
+    out = (proc.stdout or "") + (proc.stderr or "")
+    if "RESOURCE_ALREADY_EXISTS" in out or "already exists" in out:
+        raise RuntimeError(
+            f"can't import into '{tgt_path}' without overwriting: objects already exist there, "
+            f"and 'Do not overwrite existing' (--no-overwrite) has no skip-existing mode — "
+            f"import/import-dir abort on the first collision and may leave a PARTIAL copy. "
+            f"For an additive copy that imports only the MISSING notebooks and leaves existing "
+            f"ones untouched, use --only-new. To refresh everything, drop --no-overwrite.")
+    log(out.strip(), level="ERR")
+    raise RuntimeError(f"command failed ({proc.returncode}): {' '.join(cmd)}")
+
+
 def migrate_one(cli, src_profile, tgt_profile, src_path, tgt_path,
                 fmt, export_dir, overwrite, dry_run, allow_root=False) -> None:
     if fmt == "DBC":
@@ -532,8 +555,9 @@ def migrate_one(cli, src_profile, tgt_profile, src_path, tgt_path,
                         f"removed (user/group home directory?), and DBC import won't merge into an "
                         f"existing folder. Use --format SOURCE, --only-new/--changed-only, or "
                         f"migrate specific subfolders instead.")
-        run([cli, "workspace", "import", "--format", "DBC", "--file", archive, tgt_path,
-             "--profile", tgt_profile], dry_run=dry_run)
+        _import_or_guide(
+            [cli, "workspace", "import", "--format", "DBC", "--file", archive, tgt_path,
+             "--profile", tgt_profile], tgt_path, overwrite, dry_run)
     else:  # SOURCE
         local = os.path.join(export_dir, sanitize(src_path))
         os.makedirs(local, exist_ok=True)
@@ -542,7 +566,7 @@ def migrate_one(cli, src_profile, tgt_profile, src_path, tgt_path,
         cmd = [cli, "workspace", "import-dir", local, tgt_path, "--profile", tgt_profile]
         if overwrite:
             cmd.append("--overwrite")
-        run(cmd, dry_run=dry_run)
+        _import_or_guide(cmd, tgt_path, overwrite, dry_run)
 
 
 def import_one_notebook(cli, src_profile, tgt_profile, src_nb, tgt_nb,
@@ -573,27 +597,87 @@ def import_one_notebook(cli, src_profile, tgt_profile, src_nb, tgt_nb,
         run(cmd, dry_run=dry_run)
 
 
+def import_one_file(cli, src_profile, tgt_profile, src_file, tgt_file,
+                    export_dir, dry_run, overwrite=False) -> None:
+    """Export a SINGLE non-notebook workspace FILE (.json/.whl/image/raw .py/…) and import
+    it as a file (SOURCE/DBC would turn it into a notebook). Export uses --format AUTO:
+    `export --format RAW --file` is rejected by the API (directDownload=false), while AUTO
+    downloads the raw bytes. Import uses --format RAW to force file semantics so AUTO can't
+    misclassify it as a notebook. Used by --only-new / --changed-only when files are in
+    scope (--notebooks-only off)."""
+    local = os.path.join(export_dir, sanitize(src_file) + ".rawfile")
+    run([cli, "workspace", "export", "--format", "AUTO", src_file, "--file", local,
+         "--profile", src_profile], dry_run=dry_run)
+    mkdirs(cli, tgt_profile, tgt_file.rsplit("/", 1)[0], dry_run)
+    cmd = [cli, "workspace", "import", "--format", "RAW", "--file", local, tgt_file,
+           "--profile", tgt_profile]
+    if overwrite:
+        cmd.append("--overwrite")
+    run(cmd, dry_run=dry_run)
+
+
+def import_one_object(cli, src_profile, tgt_profile, src_path, tgt_path, obj,
+                      fmt, export_dir, dry_run, overwrite=False) -> None:
+    """Route a single object to the right importer: non-notebook FILEs via --format RAW
+    (preserved as files), everything else as a notebook via DBC/SOURCE."""
+    if obj.get("object_type") == "FILE":
+        import_one_file(cli, src_profile, tgt_profile, src_path, tgt_path,
+                        export_dir, dry_run, overwrite=overwrite)
+    else:
+        import_one_notebook(cli, src_profile, tgt_profile, src_path, tgt_path,
+                            fmt, obj.get("language", ""), export_dir, dry_run,
+                            overwrite=overwrite)
+
+
+def _export_bytes(cli, profile, path, obj, export_dir, tag):
+    """Export an object to a local temp file and return its bytes; None if the export fails.
+    Notebooks use SOURCE (deterministic content — DBC embeds metadata so two exports of the
+    same notebook can differ); files use AUTO. (Local scratch only; never touches the target.)"""
+    os.makedirs(export_dir, exist_ok=True)
+    fmt = "AUTO" if obj.get("object_type") == "FILE" else "SOURCE"
+    local = os.path.join(export_dir, sanitize(path) + f".{tag}.cmp")
+    proc = run([cli, "workspace", "export", "--format", fmt, path, "--file", local,
+                "--profile", profile], check=False, dry_run=False)
+    if proc.returncode != 0:
+        return None
+    try:
+        with open(local, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def content_differs(cli, src_profile, tgt_profile, src_path, tgt_path, obj, export_dir) -> bool:
+    """True if the source and target copies of an object differ in content. The --changed-only
+    fallback when there is no audit-table baseline: comparing modified_at across two workspaces
+    is unreliable (a target's timestamp is its last WRITE time, not its content version), so
+    compare actual bytes. On any export failure, assume they differ — re-migrating is safer
+    than silently skipping a real change. Exports are read-only (local scratch only)."""
+    src_b = _export_bytes(cli, src_profile, src_path, obj, export_dir, "csrc")
+    tgt_b = _export_bytes(cli, tgt_profile, tgt_path, obj, export_dir, "ctgt")
+    if src_b is None or tgt_b is None:
+        return True
+    return src_b != tgt_b
+
+
 def migrate_new_only(cli, args, src, tgt, run_id, operator, source_host, target_host):
-    """Import only the notebooks missing on the target; existing target notebooks
-    are never overwritten or deleted. Returns (result_tuple, audit_rows)."""
+    """Import only the objects missing on the target; existing target objects are never
+    overwritten or deleted. Notebooks go via DBC/SOURCE; non-notebook FILEs via --format
+    RAW. walk() already drops FILEs when --notebooks-only is set. Returns (result, rows)."""
     src_profile, tgt_profile = args.source_profile, args.target_profile
     src_objs = walk(cli, src_profile, src, args)
-    notebooks = [o for o in src_objs if o.get("object_type") == "NOTEBOOK"]
-    files = [o for o in src_objs if o.get("object_type") == "FILE"]
-    if files:
-        log(f"only-new: skipping {len(files)} non-notebook FILE object(s) — "
-            f"single-object import covers notebooks only (use DABs/Terraform for files).",
-            level="WARN")
+    nnb = sum(1 for o in src_objs if o.get("object_type") == "NOTEBOOK")
+    nfi = sum(1 for o in src_objs if o.get("object_type") == "FILE")
 
     tgt_existing = {o.get("path") for o in walk(cli, tgt_profile, tgt, args)}
     new_objs, skipped = [], 0
-    for o in notebooks:
+    for o in src_objs:
         tp = child_target_path(o.get("path", ""), src, tgt)
         if tp in tgt_existing:
             skipped += 1
         else:
             new_objs.append(o)
-    log(f"only-new: source notebooks={len(notebooks)}  new={len(new_objs)}  "
+    log(f"only-new: source notebooks={nnb} files={nfi}  new={len(new_objs)}  "
         f"already-on-target={skipped} (left untouched)")
 
     status = "DRY-RUN" if args.dry_run else "OK"
@@ -601,19 +685,20 @@ def migrate_new_only(cli, args, src, tgt, run_id, operator, source_host, target_
     for o in new_objs:
         sp = o.get("path", "")
         tp = child_target_path(sp, src, tgt)
+        kind = "file" if o.get("object_type") == "FILE" else "notebook"
         if args.dry_run:
-            log(f"would import NEW notebook: {tp}")
+            log(f"would import NEW {kind}: {tp}")
             continue
         try:
-            import_one_notebook(cli, src_profile, tgt_profile, sp, tp,
-                                args.format, o.get("language", ""), args.export_dir, False)
+            import_one_object(cli, src_profile, tgt_profile, sp, tp, o,
+                              args.format, args.export_dir, False)
             imported += 1
         except RuntimeError as e:
             log(f"failed importing {sp}: {e}", level="WARN")
     if not args.dry_run:
         if imported != len(new_objs):
             status = "PARTIAL"
-        log(f"only-new: imported {imported}/{len(new_objs)} new notebook(s); "
+        log(f"only-new: imported {imported}/{len(new_objs)} new object(s); "
             f"{skipped} existing left untouched",
             level="INFO" if status == "OK" else "WARN")
 
@@ -682,29 +767,38 @@ def _resolve_conflict(args, tp, state):
 
 
 def migrate_changed_only(cli, args, src, tgt, run_id, operator, source_host, target_host):
-    """Incremental sync: import only NEW or MODIFIED notebooks, skip unchanged ones — and
-    flag CONFLICTS (changed on both source and target since the last migration).
+    """Incremental sync: import only NEW or MODIFIED objects, skip unchanged ones — and flag
+    CONFLICTS (changed on both source and target since the last migration).
 
-    New/modified detection uses the audit table as a baseline (state captured at the last
-    migration): a notebook is a conflict when BOTH its source and target modified_at are
-    newer than that baseline. Conflicts are resolved per --on-conflict (prompt/source/target/
-    skip). Without a baseline (first migration, or audit off) it falls back to a simple
-    source-vs-target modified_at compare. Returns (result, audit_rows)."""
+    With an audit-table baseline (state captured at the last migration), an object is a
+    conflict when BOTH its source and target modified_at are newer than that baseline.
+    Without a baseline (first run, or audit off), timestamps across two workspaces can't be
+    trusted, so changes are detected by CONTENT diff; since a content difference can't be
+    attributed to one side, it is treated as a CONFLICT. Conflicts are resolved per
+    --on-conflict (prompt/source/target/skip) — the default keeps the target, so
+    --on-conflict source is needed to propagate source-only edits when there is no baseline.
+    Returns (result, audit_rows)."""
     src_profile, tgt_profile = args.source_profile, args.target_profile
     src_objs = walk(cli, src_profile, src, args)
-    notebooks = [o for o in src_objs if o.get("object_type") == "NOTEBOOK"]
-    files = [o for o in src_objs if o.get("object_type") == "FILE"]
-    if files:
-        log(f"changed-only: skipping {len(files)} non-notebook FILE object(s) — "
-            f"single-object import covers notebooks only.", level="WARN")
+    nnb = sum(1 for o in src_objs if o.get("object_type") == "NOTEBOOK")
+    nfi = sum(1 for o in src_objs if o.get("object_type") == "FILE")
 
     tgt_index = index_by_path(walk(cli, tgt_profile, tgt, args))
-    existing_tps = [child_target_path(o.get("path", ""), src, tgt) for o in notebooks
+    existing_tps = [child_target_path(o.get("path", ""), src, tgt) for o in src_objs
                     if child_target_path(o.get("path", ""), src, tgt) in tgt_index]
     baseline = audit_baseline(cli, args, existing_tps)
+    if existing_tps and not baseline:
+        log(f"changed-only: no audit baseline — will content-compare {len(existing_tps)} "
+            f"existing object(s), exporting BOTH the source and target copy of each "
+            f"(~{2 * len(existing_tps)} exports this run). Without a baseline a difference "
+            f"can't be attributed to source vs target, so it is treated as a CONFLICT and "
+            f"resolved per --on-conflict={args.on_conflict} (default keeps the target — use "
+            f"--on-conflict source to propagate source edits). Enable the audit Delta table "
+            f"(--audit-table) for cheap, attributed incremental sync at scale.",
+            level="WARN")
 
     new_objs, mod_objs, conflicts, unchanged = [], [], [], 0
-    for o in notebooks:
+    for o in src_objs:
         tp = child_target_path(o.get("path", ""), src, tgt)
         t = tgt_index.get(tp)
         if t is None:
@@ -714,19 +808,35 @@ def migrate_changed_only(cli, args, src, tgt, run_id, operator, source_host, tar
         base = baseline.get(tp)
         if base:
             src_edited, tgt_edited = cur_s > base[0], cur_t > base[1]
+            # Some workspace FILE objects expose no modified_at, so a missing timestamp makes
+            # `0 > base` always False and hides a real edit. When the SOURCE timestamp is
+            # absent, decide src_edited by content instead.
+            if not src_edited and not cur_s:
+                src_edited = content_differs(cli, src_profile, tgt_profile,
+                                             o.get("path", ""), tp, o, args.export_dir)
+            # If the source changed but the TARGET timestamp is absent, we can't rule out a
+            # concurrent target edit — escalate to the conflict path so --on-conflict decides
+            # rather than silently overwriting the target.
+            if src_edited and not tgt_edited and not cur_t:
+                tgt_edited = True
             if src_edited and tgt_edited:
                 conflicts.append(o)
             elif src_edited:
                 mod_objs.append(o)
             else:
                 unchanged += 1
-        elif cur_s > cur_t:                       # no baseline -> simple compare
-            mod_objs.append(o)
+        # No audit baseline: comparing modified_at across two workspaces is unreliable, so
+        # diff the actual CONTENT. Without a baseline a difference can't be attributed to the
+        # source or the target, so route it to the conflict path (governed by --on-conflict)
+        # rather than blindly overwriting the target.
+        elif content_differs(cli, src_profile, tgt_profile, o.get("path", ""), tp,
+                             o, args.export_dir):
+            conflicts.append(o)
         else:
             unchanged += 1
 
     note = "" if (baseline or args.no_audit or args.no_audit_table) else "  [no audit baseline]"
-    log(f"changed-only: source notebooks={len(notebooks)}  new={len(new_objs)}  "
+    log(f"changed-only: source notebooks={nnb} files={nfi}  new={len(new_objs)}  "
         f"modified={len(mod_objs)}  conflicts={len(conflicts)}  unchanged={unchanged}{note}")
 
     # Resolve conflicts -> source-overwrite / keep-target(record) / skip(re-nag next run).
@@ -734,7 +844,8 @@ def migrate_changed_only(cli, args, src, tgt, run_id, operator, source_host, tar
     for o in conflicts:
         tp = child_target_path(o.get("path", ""), src, tgt)
         if args.dry_run:
-            log(f"CONFLICT (would prompt): {tp}", level="WARN")
+            act = "would prompt" if args.on_conflict == "prompt" else f"would {args.on_conflict}"
+            log(f"CONFLICT ({act}): {tp}", level="WARN")
             continue
         decision = _resolve_conflict(args, tp, conflict_state)
         if decision == "source":
@@ -757,9 +868,9 @@ def migrate_changed_only(cli, args, src, tgt, run_id, operator, source_host, tar
             log(f"would migrate {state_lbl}: {tp}")
             continue
         try:
-            import_one_notebook(cli, src_profile, tgt_profile, sp, tp, args.format,
-                                o.get("language", ""), args.export_dir, False,
-                                overwrite=(state_lbl in ("MODIFIED", "CONFLICT")))
+            import_one_object(cli, src_profile, tgt_profile, sp, tp, o, args.format,
+                              args.export_dir, False,
+                              overwrite=(state_lbl in ("MODIFIED", "CONFLICT")))
             imported += 1
         except RuntimeError as e:
             log(f"failed migrating {sp}: {e}", level="WARN")
@@ -812,15 +923,21 @@ def main() -> int:
                     help="Prepend to each source path on the target (default: 1:1 same path).")
     ap.add_argument("--export-dir", default=f"./ws-export-{datetime.now():%Y%m%d-%H%M%S}",
                     help="Local staging directory for exported artifacts.")
-    ap.add_argument("--no-overwrite", action="store_true", help="Do not overwrite on the target.")
+    ap.add_argument("--no-overwrite", action="store_true",
+                    help="Full mode: do NOT pass --overwrite. NOTE: import/import-dir have no "
+                         "skip-existing mode, so this ABORTS on the first object already on the "
+                         "target (no additive copy). For additive, use --only-new. (CLI-only; the "
+                         "app no longer exposes this.)")
     ap.add_argument("--only-new", action="store_true",
-                    help="Migrate ONLY notebooks that don't already exist on the target; never "
-                         "overwrite or delete existing target notebooks. Imports per-notebook "
-                         "(overwrite/verify settings are ignored). Notebooks only — skips FILE objects.")
+                    help="Migrate ONLY objects that don't already exist on the target; never "
+                         "overwrite or delete existing target objects. Imports per-object "
+                         "(overwrite/verify settings are ignored). Notebooks via DBC/SOURCE, files "
+                         "via RAW; pass --notebooks-only to skip files.")
     ap.add_argument("--changed-only", action="store_true",
-                    help="Incremental sync: migrate ONLY new or modified notebooks (by modified_at "
+                    help="Incremental sync: migrate ONLY new or modified objects (by modified_at "
                          "vs the target copy); skip unchanged ones. New are added, modified overwrite. "
-                         "Per-notebook (verify ignored). Notebooks only — skips FILE objects.")
+                         "Per-object (verify ignored). Notebooks via DBC/SOURCE, files via RAW; "
+                         "pass --notebooks-only to skip files.")
     ap.add_argument("--on-conflict", choices=["prompt", "source", "target", "skip"], default="prompt",
                     help="In --changed-only, when a notebook changed on BOTH source and target since "
                          "the last migration (detected via the audit-table baseline): prompt the user "
@@ -902,7 +1019,7 @@ def main() -> int:
             f"files={'excluded' if args.notebooks_only else 'included'}")
     else:
         log(f"scope          : full {args.format} export copies the WHOLE folder "
-            f"(--skip-repos/--notebooks-only apply only to --only-new/--changed-only + preview)")
+            f"(--skip-repos/--notebooks-only do NOT apply here — use --only-new/--changed-only to filter)")
     if args.only_new:
         log("mode           : only-new (import notebooks missing on target; never overwrite/delete)")
     if args.changed_only:
@@ -981,33 +1098,45 @@ def main() -> int:
         status, sc, tc = "DONE", None, None
         src_objs, tgt_objs = [], []
         if not args.no_verify and not args.dry_run:
-            src_objs = walk(cli, args.source_profile, src, args)
-            tgt_objs = walk(cli, args.target_profile, tgt, args)
+            # Full mode copies the WHOLE folder (Repos flattened to plain folders, files
+            # included), so verify UNFILTERED on both sides. Applying skip-repos here hides
+            # a Repo on the SOURCE (a REPO object) but not on the TARGET (where it landed as
+            # a plain folder), which would flag a false MISMATCH.
+            src_objs = ws_walk(cli, args.source_profile, src,
+                               skip_repos=False, notebooks_only=False)
+            tgt_objs = ws_walk(cli, args.target_profile, tgt,
+                               skip_repos=False, notebooks_only=False)
             sc, tc = len(src_objs), len(tgt_objs)
             status = "OK" if sc == tc else "MISMATCH"
             log(f"verify: source={sc} target={tc} -> {status}",
                 level="INFO" if status == "OK" else "WARN")
         if args.dry_run:
             # Richer dry-run: enumerate the source (read-only) to show real scope.
-            src_objs = walk(cli, args.source_profile, src, args)
+            # NOTE: only Full mode reaches here (only-new/changed-only return earlier).
+            # Full mode copies the WHOLE folder, so enumerate UNFILTERED — the count must
+            # reflect what actually gets copied (Repos flattened to plain folders on the
+            # target, files included), and it lines up with the post-copy verify counts.
+            src_objs = ws_walk(cli, args.source_profile, src,
+                               skip_repos=False, notebooks_only=False)
             nnb = sum(1 for o in src_objs if o.get("object_type") == "NOTEBOOK")
             nfi = sum(1 for o in src_objs if o.get("object_type") == "FILE")
             scope = f"{nnb} notebook(s)" + (f" + {nfi} file(s)" if nfi else "")
-            extras = []
-            if args.skip_repos:
-                extras.append("Git folders skipped — re-clone on target")
-            if args.notebooks_only and not nfi:
-                extras.append("files excluded")
-            tail = f"  ({'; '.join(extras)})" if extras else ""
-            log(f"would migrate {scope} from {src}{tail}")
+            log(f"would migrate {scope} from {src} (Full mode copies the WHOLE folder — "
+                f"Git/Repo folders flattened to plain folders, files included)")
+            if args.skip_repos or args.notebooks_only:
+                log("note: Skip-repos/Notebooks-only do NOT apply in Full mode; the count "
+                    "above already includes Repo contents and files. Use --only-new/"
+                    "--changed-only to actually filter.", level="WARN")
         results.append((src, tgt, status, sc, tc))
 
         # --- AUDIT capture (reuses the walks above; populated for dry-run too, as a preview) ---
         if audit_enabled:
             if not src_objs:
-                src_objs = walk(cli, args.source_profile, src, args)
+                src_objs = ws_walk(cli, args.source_profile, src,
+                                   skip_repos=False, notebooks_only=False)
             tgt_index = {} if args.dry_run else index_by_path(
-                tgt_objs if tgt_objs else walk(cli, args.target_profile, tgt, args))
+                tgt_objs if tgt_objs else ws_walk(cli, args.target_profile, tgt,
+                                                  skip_repos=False, notebooks_only=False))
             all_rows.extend(capture_audit_rows(
                 src_objs, tgt_index, src=src, tgt=tgt, status=status, fmt=args.format,
                 run_id=run_id, operator=operator, source_host=source_host, target_host=target_host))

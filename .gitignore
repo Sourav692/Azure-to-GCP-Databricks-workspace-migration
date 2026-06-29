@@ -1,0 +1,7 @@
+ws-export-*/
+audit-logs/
+jobs-bundle/
+*.pyc
+__pycache__/
+__pycache__/migrate_notebooks_cli.cpython-313.pyc
+app/__pycache__/app.cpython-313.pyc

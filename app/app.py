@@ -312,26 +312,34 @@ with tab_migrate:
         if mode == "Changed only":
             on_conflict = st.selectbox(
                 "On conflict (changed on both sides)", ["target", "source", "skip"],
-                help="The interactive 'prompt' mode isn't usable from the GUI; pick a fixed "
-                     "policy. 'target' keeps the target copy (safest).")
+                help="Resolution when an object changed on both sides. Without the UC audit "
+                     "table, content differences can't be attributed to a side, so they ALL "
+                     "count as conflicts: 'target' keeps the target (safest — but your source "
+                     "edit won't propagate), 'source' overwrites with source (propagates "
+                     "edits), 'skip' defers. Pick 'source' if you just want source edits to sync.")
     with o3:
-        skip_repos = st.checkbox("Skip Git/Repo folders", value=True,
+        is_full = mode == "Full (overwrite)"
+        _na = " — N/A in Full mode (applies to Only-new / Changed-only)" if is_full else ""
+        skip_repos = st.checkbox("Skip Git/Repo folders", value=True, disabled=is_full,
                                  help="On by default. A Repo should be re-cloned from Git on "
                                       "the target, not copied as loose objects. Uncheck to "
-                                      "walk into Repos.")
-        notebooks_only = st.checkbox("Notebooks only (skip files)", value=False,
+                                      "walk into Repos." + _na)
+        notebooks_only = st.checkbox("Notebooks only (skip files)", value=False, disabled=is_full,
                                      help="Ignore workspace FILE objects (.py/.json/.whl/...); "
-                                          "migrate notebooks only.")
-        no_overwrite = st.checkbox("Do not overwrite existing (Full mode)", value=False,
-                                   help="Full mode only: skip notebooks already on the target "
-                                        "instead of overwriting them.")
+                                          "migrate notebooks only." + _na)
         verify = st.checkbox("Verify counts after migrate", value=True,
                              help="After migrating, re-list source and target and confirm the "
                                   "notebook counts match.")
-    st.caption("ℹ️ **Skip-repos / Notebooks-only** apply to **Only-new** and **Changed-only** "
-               "modes (and the preview). **Full** mode copies the whole folder via DBC/SOURCE. "
-               "Full mode can't overwrite a user home directory (e.g. `/Users/you@co.com`) — "
-               "use Only-new/Changed-only or pick specific subfolders for those.")
+    if is_full:
+        st.caption("ℹ️ **Full mode copies the whole folder** via DBC/SOURCE — **Skip-repos / "
+                   "Notebooks-only do not apply** (disabled above; the copy includes Git/Repo "
+                   "folders and non-notebook files regardless). To migrate notebooks while "
+                   "skipping Repos/files, switch to **Only-new** or **Changed-only**. Full mode "
+                   "also can't overwrite a user home directory (e.g. `/Users/you@co.com`) — pick "
+                   "specific subfolders or use the per-notebook modes for those.")
+    else:
+        st.caption("ℹ️ **Skip-repos / Notebooks-only** apply in this mode — they filter, "
+                   "per-object, which notebooks/files are copied.")
 
     with st.expander("🧾  Audit sinks (advanced)"):
         st.caption("Local manifests are always written (they power the dashboard). The UC "
@@ -355,7 +363,7 @@ with tab_migrate:
                  "tree. Leave OFF unless you are certain.")
 
     selected_roots = [p for p in st.session_state.paths if p.rstrip("/") in PROTECTED_ROOTS or p == "/"]
-    if selected_roots and fmt_choice == "DBC" and not no_overwrite and not allow_root:
+    if selected_roots and is_full and fmt_choice == "DBC" and not allow_root:
         st.warning(f"Selected top-level root(s) {selected_roots} with DBC overwrite will be "
                    "refused by the script unless you enable the Danger-zone option.")
 
@@ -373,15 +381,18 @@ with tab_migrate:
             cmd += ["--only-new"]
         elif mode == "Changed only":
             cmd += ["--changed-only", "--on-conflict", on_conflict]
-        else:
-            if no_overwrite:
-                cmd += ["--no-overwrite"]
+        # Full mode: always overwrites (the CLI default). No additive sub-option — for an
+        # additive copy use Only-new; --no-overwrite is CLI-only (it can't skip-and-continue).
         if not verify:
             cmd += ["--no-verify"]
-        if not skip_repos:
-            cmd += ["--no-skip-repos"]
-        if notebooks_only:
-            cmd += ["--notebooks-only"]
+        # Skip-repos / Notebooks-only only affect the per-notebook modes; the Full-mode
+        # whole-folder copy ignores them, so don't emit them there (keeps the CLI's
+        # scope/preview output honest about what actually gets copied).
+        if mode != "Full (overwrite)":
+            if not skip_repos:
+                cmd += ["--no-skip-repos"]
+            if notebooks_only:
+                cmd += ["--notebooks-only"]
         if allow_root:
             cmd += ["--allow-root-overwrite"]
         # Audit: local always on; volume/table opt-in.
